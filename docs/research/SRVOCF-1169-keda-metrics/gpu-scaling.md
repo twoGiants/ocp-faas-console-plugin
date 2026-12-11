@@ -9,151 +9,131 @@ Spike: research doc. Companion to [keda-telemetry-sources.md](keda-telemetry-sou
 
 ## Summary
 
-1. There is no GPU scaler in upstream KEDA 2.21 [S1], and upstream has rejected adding a native one for now: reading GPU state requires NVML, which needs CGO (KEDA builds with `CGO_ENABLED=0`) and node-local hardware access, so the community consensus is an external gRPC scaler instead [S2].
-2. On OCP 4.22 with CMA 2.19.0-4, the only Red Hat-documented GPU-capable route is the **Prometheus trigger against DCGM exporter metrics**. The CMA docs list exactly six triggers (Prometheus, CPU, memory, Kafka, cron, kubernetes-workload) and do not document the `external` (or `metrics-api`) trigger types [S13], which blocks the external-scaler ecosystem, including the starting-point [pmady/keda-gpu-scaler](https://github.com/pmady/keda-gpu-scaler), from being more than an unsupported experiment here.
-3. GPU telemetry for function workloads comes from the node-level **DCGM exporter**. When deployed by the NVIDIA GPU Operator it runs with `DCGM_EXPORTER_KUBERNETES=true` by default [S23], so its Prometheus series carry `pod`, `namespace`, and `container` labels out of the box. Per-function attribution (joining a DCGM series to a specific function) additionally needs opt-in pod-label enrichment (`enablePodLabels`, off by default) [S24][S25] or a join through kube-state-metrics.
-4. None of this requires changes to CMA or KEDA. What it requires is cluster-side: NVIDIA GPU hardware, the NFD and GPU Operators [S20][S21], and, for per-function labeling, a ClusterPolicy change. On our GPU-less dev cluster, the full scaling and dashboard logic can be tested with a **fake DCGM exporter** that serves real series names and label sets [S26][S27][S28].
+1. No GPU scaler exists in upstream KEDA 2.21 [S1], and upstream has rejected a native one for now: reading GPU state needs NVML, i.e. CGO (KEDA builds with `CGO_ENABLED=0`) and node-local access, so the community consensus is an external gRPC scaler [S2].
+2. On OCP 4.22 with CMA 2.19.0-4, the only Red Hat-documented GPU-capable route is the **Prometheus trigger against DCGM exporter metrics**. The CMA docs list six triggers (Prometheus, CPU, memory, Kafka, cron, kubernetes-workload) and omit `external` and `metrics-api` [S13], which keeps the external-scaler ecosystem, including [pmady/keda-gpu-scaler](https://github.com/pmady/keda-gpu-scaler), outside the supported surface here.
+3. GPU telemetry for function workloads comes from the node-level **DCGM exporter**. Deployed by the GPU Operator it runs with `DCGM_EXPORTER_KUBERNETES=true` [S23], so its series carry `pod`/`namespace`/`container` labels out of the box. Per-function attribution additionally needs opt-in pod-label enrichment (`enablePodLabels`, off by default) [S24][S25] or a kube-state-metrics join.
+4. Nothing above requires changes to CMA or KEDA; the requirements are cluster-side (GPU hardware, NFD and GPU Operators [S20][S21], a ClusterPolicy change for pod labels). On our GPU-less dev cluster the full scaling and dashboard logic is testable with a **fake DCGM exporter** serving real series names and label sets [S26][S27][S28].
 
 ## 1. GPU scaling routes
 
 ### 1.1 Overview
 
-| Route | Signal it scales on | Maturity / maintenance | Fit on OCP 4.22 + CMA 2.19.0-4 |
+| Route | Signal it scales on | Maturity | Fit on OCP 4.22 + CMA 2.19.0-4 |
 |---|---|---|---|
-| Prometheus trigger + DCGM metrics | Any PromQL over DCGM series, e.g. `avg(DCGM_FI_DEV_GPU_UTIL{namespace=...})`; `threshold` scales up, `activationThreshold` gates scale-to-zero [S7] | KEDA core scaler since v1.0, maintained by the KEDA community; documented and supported by Red Hat for CMA [S13] | **Yes, the only supported route.** CMA docs use OCP monitoring (Thanos querier) as the Prometheus source; `namespace` parameter is mandatory with OCP monitoring [S13] |
-| External gRPC scaler (e.g. pmady/keda-gpu-scaler) | Metric served over KEDA's `ExternalScaler` gRPC contract; the pmady scaler reads NVML directly on GPU nodes (SM utilization, memory, temperature, power, plus vLLM/Triton engine metrics) [S3] | pmady/keda-gpu-scaler: v1.0.2 (2026-10-12), 136 stars, single maintainer, active since 2026-03, Apache-2.0 [S3]; see 1.3 | **No, not supported.** CMA does not document the `external` trigger type [S13]; also untested on OpenShift (tested on OKE/EKS/GKE/AKS/kubeadm) [S4] |
-| metrics-api trigger | Any REST endpoint returning a scalar (json/xml/yaml/prometheus formats), e.g. a service that computes a GPU-derived value; can aggregate across service endpoints [S8] | KEDA core scaler since v2.0, community-maintained [S8] | **No, not documented by CMA** (not in the CMA trigger list [S13]) |
-| kubernetes-workload trigger | Count of matching non-terminated pods (or distinct nodes hosting them); no GPU signal, scales on workload presence [S9] | KEDA core scaler since v2.4, community-maintained [S9] | **Yes, documented** (CMA docs section 3.4.6 [S13]). Coarse: only useful for indirect, presence-based scaling |
-| Native KEDA GPU scaler | n/a | Does not exist in 2.21 [S1]; proposal in KEDA issue #7538 is open (`needs-discussion`), and the proposer pivoted to an external scaler because of the CGO and node-locality constraints [S2] | n/a, and CMA lags upstream by ~2 minors anyway |
+| Prometheus trigger + DCGM | Any PromQL over DCGM series, e.g. `avg(DCGM_FI_DEV_GPU_UTIL{namespace=...})`; `threshold` scales up, `activationThreshold` gates scale-to-zero [S7] | KEDA core, community-maintained; documented by Red Hat for CMA [S13] | **Yes, the only supported route.** CMA docs use OCP monitoring (Thanos querier) as the source; `namespace` parameter mandatory [S13] |
+| External gRPC scaler (pmady/keda-gpu-scaler) | KEDA `ExternalScaler` gRPC contract; reads NVML on GPU nodes (utilization, memory, temperature, power, plus vLLM/Triton engine metrics) [S3] | v1.0.2 (2026-10-12), 136 stars, single maintainer; see 1.3 | **No, unsupported.** `external` trigger not documented for CMA [S13]; untested on OpenShift [S4] |
+| metrics-api trigger | Any REST endpoint returning a scalar (json/xml/yaml/prometheus), can aggregate across endpoints [S8] | KEDA core since v2.0 [S8] | **No, not documented by CMA** [S13] |
+| kubernetes-workload trigger | Count of matching non-terminated pods (or nodes); no GPU signal [S9] | KEDA core since v2.4 [S9] | **Yes, documented** [S13], but coarse presence-based scaling only |
+| Native KEDA GPU scaler | n/a | Does not exist; KEDA issue #7538 open (`needs-discussion`), proposer pivoted to an external scaler [S1][S2] | n/a |
 
-NVIDIA itself ships no KEDA external scaler: the kedacore external-scalers community repo [S12] and an Artifact Hub search for GPU scalers both come up empty; the only substantial GPU external scaler found is pmady/keda-gpu-scaler [S3].
+NVIDIA ships no KEDA external scaler: the kedacore/external-scalers repo and Artifact Hub have no GPU entries [S12]; pmady/keda-gpu-scaler is the only substantial one found [S3].
 
 ### 1.2 Prometheus trigger + DCGM (the reference route)
 
-Microsoft's AKS documentation is the clearest end-to-end reference for this pattern: a ScaledObject with a `prometheus` trigger whose `query` averages `DCGM_FI_DEV_GPU_UTIL` for the workload, `threshold: '5'` and `activationThreshold: '2'` [S6]. The pattern translates directly to CMA: the CMA docs document the same trigger with the OCP monitoring stack (Thanos querier at `https://thanos-querier.openshift-monitoring.svc.cluster.local:9092`) as `serverAddress`, with `namespace` mandatory for namespaced queries [S13].
+Microsoft's AKS doc is the clearest end-to-end reference: a ScaledObject with a `prometheus` trigger averaging `DCGM_FI_DEV_GPU_UTIL`, `threshold: '5'`, `activationThreshold: '2'` [S6]. The pattern translates directly to CMA: same trigger, with the OCP Thanos querier as `serverAddress` and `namespace` mandatory [S13]. Two caveats:
 
-Two caveats from that reference:
+- The AKS example filters `{deployment="my-gpu-workload"}` [S6], but `deployment` is not a DCGM label (see 2.3); the portable selectors are `pod`, `namespace`, `container`.
+- The CMA docs warn that `minReplicaCount: 0` breaks signals scraped from the scaled app itself [S13]. DCGM is node-level, so GPU series persist at zero replicas, making DCGM a reliable 0->1 activation signal.
 
-- The AKS example filters with `{deployment="my-gpu-workload"}` [S6]. A `deployment` label is not one of the labels DCGM exporter emits (see 2.2); the portable selectors are `pod`, `namespace`, `container`. On our cluster the query would be e.g. `avg(DCGM_FI_DEV_GPU_UTIL{namespace="<fn-ns>"})`, or pod-based and joined downstream.
-- The CMA docs warn that if Prometheus collects metrics from the scaled application itself, `minReplicaCount: 0` breaks the signal (no pods, no metrics) [S13]. DCGM does not have this problem: it is a node-level exporter, so GPU series persist while the workload is at zero replicas. This makes DCGM a reliable 0->1 activation signal.
+Cost: 15-30s path latency (scrape interval 15s [S24] plus `pollingInterval`) [S3][S5].
 
-Path latency is the known cost of this route: metric freshness is bounded by the scrape interval (GPU Operator ServiceMonitor default 15s [S24]) plus the trigger's `pollingInterval`, roughly 15-30s end to end [S3][S5].
+### 1.3 External scalers
 
-### 1.3 External scalers, incl. the pmady starting point
+KEDA supports `type: external` triggers over a gRPC contract [S10][S11]; kedacore/external-scalers lists community scalers (none GPU) [S12]. **pmady/keda-gpu-scaler** [S3] is real, current, and substantial:
 
-KEDA (and therefore, in principle, any KEDA-based build) supports `type: external` triggers: KEDA acts as gRPC client and calls `IsActive`, `GetMetricSpec`, `GetMetrics` on any service implementing the `externalscaler.proto` contract [S10][S11]. The kedacore/external-scalers repo lists community scalers (none GPU-related) and points to Artifact Hub for the rest [S12].
-
-**pmady/keda-gpu-scaler** [S3] is real, current, and more substantial than a typical blog toy:
-
-- A DaemonSet on nodes labeled `nvidia.com/gpu.present=true` reads GPU metrics via NVML (`go-nvml`) and serves the KEDA external-scaler gRPC interface; the ScaledObject picks `scalerAddress`, a metric or a profile (vllm-inference, triton-inference, training, batch, ...), `targetValue`, and `activationThreshold` for scale-to-zero [S3].
-- Metrics: `gpu_utilization`, `memory_utilization`, `memory_used_mib`/`_percent`, `temperature`, `power_draw`, PCIe/NVLink throughput, plus vLLM queue depth and KV cache usage and Triton queue metrics from the engines' own `/metrics` endpoints [S3].
-- Maintenance: created 2026-03, latest release v1.0.2 on 2026-10-12, pushed 2026-11-11, 136 stars, 35 forks, Apache-2.0, DOI-registered, e2e tests on real cloud GPU clusters (Terratest, manual and billed) [S3]. Single-maintainer project; treat as community-grade despite the polish.
-- The CNCF blog post from the starting points [S5] is by the same author (Pavan Madduri) and is effectively the project's design write-up, not independent validation.
+- DaemonSet on `nvidia.com/gpu.present=true` nodes, reads NVML via `go-nvml`, serves the KEDA gRPC contract; ScaledObject picks `scalerAddress`, a metric or profile (vllm-inference, triton-inference, training, batch, ...), `targetValue`, `activationThreshold` [S3].
+- Metrics: `gpu_utilization`, `memory_utilization`, `memory_used_mib`/`_percent`, `temperature`, `power_draw`, PCIe/NVLink throughput, plus vLLM queue depth/KV cache and Triton queue metrics [S3].
+- Maintenance: active since 2026-03, v1.0.2 released 2026-10-12, pushed 2026-11-11, 136 stars, Apache-2.0, e2e-tested on real cloud GPU clusters; single-maintainer, community-grade [S3]. The CNCF blog post from the starting points [S5] is by the same author, a design write-up rather than independent validation.
 
 Why it cannot be the answer on OCP 4.22 + CMA 2.19.0-4:
 
-1. **The `external` trigger is not documented for CMA.** The CMA 4.22 docs state "The custom metrics autoscaler currently supports the Prometheus, CPU, memory, Apache Kafka, and cron triggers" and additionally document the kubernetes-workload trigger; there is no external-scaler section anywhere on the page [S13]. CMA is built on upstream KEDA 2.19, which ships the external scaler, so the trigger plausibly works at runtime, but it is outside Red Hat's documented and supported surface. Using it would be an unsupported configuration; live verification is the only way to know (PoC candidate, flagged as unsupported).
-2. It is a DaemonSet needing NVML (`libnvidia-ml.so`), the NVIDIA runtime class or host device mounts, and hostPath volumes [S3]; on OpenShift that also means SCC work. Untested on OpenShift (supported list: OKE, EKS, GKE, AKS, vanilla kubeadm) [S4].
-3. Multi-node clusters are not aggregated yet: each scaler pod reports its node only, so you need one ScaledObject per node or node selectors (open issue #142) [S3].
-4. It is pointless without GPU nodes anyway: the scaler exits immediately when NVML initialization fails [S4].
-
-Its own tests use a mock GPU collector (`pkg/gpu/mock.go`) so the gRPC path can be developed without hardware [S4][S5]; that mock is in-repo for its unit/e2e suites, not a deployable dev-cluster fixture.
+1. **The `external` trigger is outside CMA's documented surface** [S13]. CMA is built on KEDA 2.19, which ships the external scaler, so it plausibly works, but it would be an unsupported configuration. Live verification is the only way to know (PoC candidate, flagged as unsupported).
+2. It needs NVML, the NVIDIA runtime/host device mounts and hostPath volumes [S3], i.e. SCC work on OpenShift, and is untested there (supported: OKE, EKS, GKE, AKS, kubeadm) [S4].
+3. No multi-node aggregation yet: each scaler pod reports its node only (open issue #142) [S3].
+4. Pointless without GPU nodes: the scaler exits on NVML init failure [S4]. Its own tests use an in-repo mock GPU collector for hardware-free development [S4][S5], not a deployable fixture.
 
 ## 2. DCGM/GPU metrics inventory
 
 ### 2.1 What DCGM exporter is
 
-DCGM exporter exposes NVIDIA Data Center GPU Manager (DCGM) fields in Prometheus text format [S16][S30]. The metrics it emits are chosen by a collector CSV/ConfigMap; the shipped default set plus optional rows are documented in the NVIDIA DCGM reference [S14], and the default CSV lives in the repo [S17]. Default listen port is 9400 [S23].
-
-Note on names: the current default CSV in the repo uses canonical field names (`DCGM_FI_DEV_GPU_UTIL_RATIO`, `DCGM_FI_DEV_FB_USED_BYTES`, ratio/bytes units) [S17], while the NVIDIA docs' "shipped default metrics" table lists the legacy configured names (`DCGM_FI_DEV_GPU_UTIL`, `DCGM_FI_DEV_FB_USED`) mapped to canonical fields [S14], and vendor examples (Microsoft [S6], Grafana dashboards) still use the legacy names. Which names and units a given dcgm-exporter version emits must be verified live against `/metrics`; this affects both scaling queries and dashboards.
+DCGM exporter exposes NVIDIA DCGM fields in Prometheus text format [S16][S30]; the emitted metrics are chosen by a collector CSV/ConfigMap [S14][S17], default port 9400 [S23]. Name drift: the repo's default CSV now uses canonical names/units (`DCGM_FI_DEV_GPU_UTIL_RATIO`, `DCGM_FI_DEV_FB_USED_BYTES`) [S17], while the docs, vendor examples (Microsoft [S6]) and fake exporters use the legacy percent/MiB names [S14]. What a given version emits must be verified live against `/metrics`; this affects both scaling queries and dashboards.
 
 ### 2.2 Metrics relevant to function workloads
 
-From the shipped default set [S14][S17] (legacy names, most commonly referenced):
+From the shipped default set [S14][S17] (legacy names):
 
 | Metric | Meaning | Dashboard use |
 |---|---|---|
-| `DCGM_FI_DEV_GPU_UTIL` | GPU (SM) utilization, percent | Core utilization panel |
-| `DCGM_FI_DEV_MEM_COPY_UTIL` | Memory controller utilization, percent | Memory pressure panel |
-| `DCGM_FI_DEV_FB_USED` / `DCGM_FI_DEV_FB_FREE` / `DCGM_FI_DEV_FB_RESERVED` | Framebuffer memory used/free/reserved | VRAM panel |
-| `DCGM_FI_DEV_GPU_TEMP` / `DCGM_FI_DEV_MEMORY_TEMP` | GPU/memory temperature | Thermal panel |
-| `DCGM_FI_DEV_POWER_USAGE` | Power draw in W | Power panel |
-| `DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION` | Cumulative energy counter | Energy/cost accounting |
-| `DCGM_FI_DEV_SM_CLOCK` / `DCGM_FI_DEV_MEM_CLOCK` | Clock frequencies | Clock panel |
-| `DCGM_FI_PROF_PIPE_TENSOR_ACTIVE`, `DCGM_FI_PROF_GR_ENGINE_ACTIVE`, `DCGM_FI_PROF_DRAM_ACTIVE` | Profiling ratios (tensor pipe, graphics engine, DRAM) | AI-workload utilization |
+| `DCGM_FI_DEV_GPU_UTIL` | GPU (SM) utilization, percent | Core utilization |
+| `DCGM_FI_DEV_MEM_COPY_UTIL` | Memory controller utilization, percent | Memory pressure |
+| `DCGM_FI_DEV_FB_USED` / `_FREE` / `_RESERVED` | Framebuffer used/free/reserved | VRAM |
+| `DCGM_FI_DEV_GPU_TEMP` / `DCGM_FI_DEV_MEMORY_TEMP` | Temperatures | Thermal |
+| `DCGM_FI_DEV_POWER_USAGE` | Power draw (W) | Power |
+| `DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION` | Cumulative energy counter | Energy/cost |
+| `DCGM_FI_DEV_SM_CLOCK` / `DCGM_FI_DEV_MEM_CLOCK` | Clock frequencies | Clocks |
+| `DCGM_FI_PROF_PIPE_TENSOR_ACTIVE`, `DCGM_FI_PROF_GR_ENGINE_ACTIVE`, `DCGM_FI_PROF_DRAM_ACTIVE` | Profiling ratios | AI-workload utilization |
 | `DCGM_FI_DEV_NVLINK_BANDWIDTH_TOTAL` | NVLink throughput | Multi-GPU jobs |
-| `DCGM_FI_DEV_XID_ERRORS` | Last XID error | Error panel |
+| `DCGM_FI_DEV_XID_ERRORS` | Last XID error | Errors |
 
 ### 2.3 Labels and per-workload attribution
 
-DCGM series labels, from the metrics reference [S14] and command reference [S15]:
+Label sets from the metrics and command references [S14][S15]:
 
 | Label set | Labels | When present |
 |---|---|---|
-| GPU entity labels | `gpu`, `UUID` (or `uuid`), `pci_bus_id`, `device`, `modelName` | Always on GPU samples |
-| MIG labels | `GPU_I_PROFILE`, `GPU_I_ID`, `GPU_CI_ID` | MIG instances |
-| Hostname | `hostname` | When hostname collection enabled (omit with `--no-hostname`) |
-| Kubernetes pod mapping | `pod`, `namespace`, `container` | With `--kubernetes` / `DCGM_EXPORTER_KUBERNETES=true`, when kubelet pod-resources mapping succeeds; legacy names `pod_name`/`pod_namespace`/`container_name` with `--use-old-namespace` |
+| GPU entity | `gpu`, `UUID` (or `uuid`), `pci_bus_id`, `device`, `modelName` | Always on GPU samples |
+| MIG | `GPU_I_PROFILE`, `GPU_I_ID`, `GPU_CI_ID` | MIG instances |
+| Hostname | `hostname` | When hostname collection enabled |
+| Pod mapping | `pod`, `namespace`, `container` | With `--kubernetes` / `DCGM_EXPORTER_KUBERNETES=true`; legacy `pod_name`/`pod_namespace`/`container_name` with `--use-old-namespace` |
 | Pod UID | `pod_uid` | Opt-in (`--kubernetes-enable-pod-uid`) |
-| Pod labels | `pod_label_*` | Opt-in (`--kubernetes-enable-pod-labels`), filtered by `--kubernetes-pod-label-allowlist-regex` |
-| DRA | `dra_claim_name`, `dra_claim_namespace`, `dra_driver_name`, `dra_pool_name`, `dra_device_name`, `dra_mig_profile`, `dra_mig_device_uuid` | With DRA mapping enabled |
-| vGPU / HPC | `vgpu`, `hpc_job` | vGPU sharing paths / HPC job mapping dir |
-| CSV label rows | e.g. `DCGM_FI_DRIVER_VERSION` | Configured as `label` type rows in the collector CSV |
+| Pod labels | `pod_label_*` | Opt-in (`--kubernetes-enable-pod-labels`), bounded by allowlist regex |
+| DRA | `dra_claim_name`, `dra_claim_namespace`, etc. | With DRA mapping enabled |
+| vGPU / HPC | `vgpu`, `hpc_job` | vGPU sharing / HPC job mapping |
+| CSV label rows | e.g. `DCGM_FI_DRIVER_VERSION` | Configured as `label` rows in the collector CSV |
 
-Attribution semantics that matter for the functions dashboards:
+Semantics that matter for the functions dashboards:
 
-- The pod mapping is built from the kubelet pod-resources socket, i.e. it reflects device-plugin GPU assignments. A series carries `pod`/`namespace`/`container` only while a pod currently holds that GPU. For time-sliced or MPS-shared GPUs, attribution needs `--kubernetes-virtual-gpus` [S15].
-- Nothing in the default label set identifies a function: `pod` is a pod name, not a function name or the func-CLI labels. Per-function views therefore need either opt-in `pod_label_*` enrichment (see 2.4) or a PromQL join with kube-state-metrics (`kube_pod_labels`) on namespace+pod.
-- Node-level attribution (`gpu`, `UUID`, `Hostname`, `modelName`) is always present, so a cluster-wide GPU fleet view works with zero extra configuration.
+- The pod mapping comes from the kubelet pod-resources socket, so it reflects device-plugin assignments and exists only while a pod holds that GPU. Time-sliced or MPS-shared GPUs need `--kubernetes-virtual-gpus` [S15].
+- Nothing in the default labels identifies a function: `pod` is a pod name. Per-function views need `pod_label_*` enrichment (2.4) or a PromQL join with `kube_pod_labels` on namespace+pod.
+- Node attribution (`gpu`, `UUID`, `hostname`, `modelName`) is always present, so a cluster-wide GPU fleet view needs no configuration.
 
-### 2.4 Deployment on OpenShift: how DCGM exporter gets there
+### 2.4 Deployment on OpenShift
 
-DCGM exporter is an operand of the NVIDIA GPU Operator, enabled by default (`dcgmExporter.enabled: true`) [S24]. The operator-rendered DaemonSet runs with:
-
-- `DCGM_EXPORTER_KUBERNETES=true` (pod mapping on by default) and `DCGM_EXPORTER_LISTEN=:9400` [S23],
-- the kubelet pod-resources socket mounted read-only at `/var/lib/kubelet/pod-resources` [S23],
-- a ServiceMonitor enabled by default (15s interval, 10s timeout) when the Prometheus Operator CRDs are served [S24],
-- `enablePodLabels`/`enablePodUID` off by default; enabling either makes the operator create a cluster-scoped ClusterRole for pods get/list/watch, and `podLabelAllowlistRegex` bounds cardinality [S24].
-
-Standalone deployment (Helm chart in the dcgm-exporter repo, without the GPU Operator) is also documented [S16][S30], but on OpenShift the GPU Operator path is the supported one (section 3).
+DCGM exporter is a GPU Operator operand, enabled by default [S24]. The operator-rendered DaemonSet runs with `DCGM_EXPORTER_KUBERNETES=true` and listens on :9400 [S23], mounts the kubelet pod-resources socket, ships a ServiceMonitor (15s) when the Prometheus Operator CRDs are served, and keeps `enablePodLabels`/`enablePodUID` off by default (enabling either makes the operator create a cluster-scoped pod-read ClusterRole; `podLabelAllowlistRegex` bounds cardinality) [S24]. Standalone Helm deployment exists [S16][S30], but on OpenShift the GPU Operator path is the supported one.
 
 ## 3. OpenShift GPU monitoring setup
 
-What the NVIDIA GPU Operator provides on OCP 4.22 [S18][S19][S21]:
+What the GPU Operator provides on OCP 4.22 [S18][S19][S21]:
 
-- Full GPU stack as operands: NVIDIA driver containers, container toolkit, device plugin, DCGM + DCGM exporter, GPU Feature Discovery, MIG manager, validators [S18]. DCGM exporter is deployed by default on GPU nodes (verified by the install output: `nvidia-dcgm-exporter-*` DaemonSet, node label `nvidia.com/gpu.deploy.dcgm-exporter=true`) [S21].
-- Installation on OpenShift: NFD Operator first (Red Hat-provided, labels GPU nodes `feature.node.kubernetes.io/pci-10de.present=true`) [S20], then the NVIDIA GPU Operator from the Red Hat Software Catalog / certified-operators source (`gpu-operator-certified`), then a ClusterPolicy; defaults are sufficient, state becomes `ready` in 10-20 minutes [S21].
-- Platform support: RHCOS 4.18 through 4.22 with GPU Operator 26.7.x (current supported release) [S18]. Supported GPUs on OpenShift (AWS/Azure/GCP/OCI VM or bare metal): T4, V100, L4, L40s, A10, A100, H100, H200 [S18].
-- Metrics collection: the namespace hosting the GPU Operator needs `openshift.io/cluster-monitoring=true` for platform Prometheus to scrape DCGM and node-status metrics; auto-set when installed in the suggested `nvidia-gpu-operator` namespace [S21]. Metrics are then queryable in the OCP console under Observe -> Metrics [S13].
-- Console dashboards: NVIDIA ships a Grafana-format DCGM dashboard that can be loaded into the OCP console as a ConfigMap in `openshift-config-managed` with the `console.openshift.io/dashboard=true` label; default panels: GPU temperature, power, SM clocks, utilization, framebuffer memory, tensor-core utilization [S22][S31]. OCP 4.10+ [S22].
+- The full GPU stack as operands: driver containers, container toolkit, device plugin, DCGM + exporter, GPU Feature Discovery, MIG manager, validators [S18]; the `nvidia-dcgm-exporter-*` DaemonSet lands on GPU nodes by default [S21].
+- Install: NFD Operator first (labels GPU nodes `feature.node.kubernetes.io/pci-10de.present=true`) [S20], then the certified `gpu-operator-certified` operator from the Red Hat catalog, then a ClusterPolicy; defaults suffice, `ready` in 10-20 minutes [S21].
+- Support: GPU Operator 26.7.x on RHCOS 4.18-4.22 [S18]; GPUs T4, V100, L4, L40s, A10, A100, H100, H200 on AWS/Azure/GCP/OCI or bare metal [S18].
+- Collection: the operator namespace needs `openshift.io/cluster-monitoring=true` (auto-set in the suggested `nvidia-gpu-operator` namespace) [S21]; series then appear under Observe -> Metrics [S13].
+- Dashboards: NVIDIA's Grafana-format DCGM dashboard loads into the OCP console as a ConfigMap in `openshift-config-managed` (temperature, power, clocks, utilization, memory, tensor-core panels) [S22][S31].
 
-So: GPU telemetry on OCP is a solved problem once you have (a) an NVIDIA data center GPU in a worker node and (b) two certified operators installed. The functions dashboards would query the same DCGM series the NVIDIA dashboard uses, restricted by namespace/pod labels as per 2.3.
+So GPU telemetry on OCP is solved once there is a data center GPU in a worker node and the two certified operators are installed; the functions dashboards would query the same DCGM series, restricted by namespace/pod as per 2.3.
 
 ## 4. Dev-cluster feasibility (no GPU hardware)
 
-A GPU is required to run the real stack, but not to test the scaling logic, queries, and dashboards. Established test approaches:
+A GPU is required for the real stack, not for testing the scaling logic, queries and dashboards:
 
-1. **Fake DCGM exporter serving real series names.** [crazytaxii/fake-dcgm-exporter](https://github.com/crazytaxii/fake-dcgm-exporter) simulates 8 GPUs (A100 default, RTX 4090, A800), serves the legacy `DCGM_FI_*` series on port 9400 with the full label set (`gpu`, `UUID`, `device`, `modelName`, `Hostname`, `DCGM_FI_DRIVER_VERSION`, `container`, `namespace`, `pod`), and maps GPUs to pods via config (`workloads: [{podName, namespace, gpus}]`) [S26][S27]. Unassigned GPUs report `DCGM_FI_DEV_GPU_UTIL` 0, assigned ones 25 [S27], which is enough to exercise activation and scale-to-zero. Ship it as a Deployment+Service in a dev namespace, scrape it with user-workload monitoring (or point the CMA Prometheus trigger's `serverAddress` straight at it [S7]), and the whole CMA -> Prometheus -> ScaledObject -> HPA chain runs without hardware. Small project, low maintenance (last activity 2024-2025); it is a dev fixture, not a product.
-2. **DCGM injection framework.** [saiakhil2012/dcgm-fake-gpu-exporter](https://github.com/saiakhil2012/dcgm-fake-gpu-exporter) simulates 1-16 GPUs with 7 behavior profiles (stable, spike, degrading, faulty, chaos, wave) using DCGM's own injection APIs [S28]. DCGM's host engine gates injection and fake-entity creation behind `DCGM_ENABLE_INJECTION_APIS=1` [S29], and dcgm-exporter itself accepts fake entities with `--fake-gpus` [S15]. Heavier than option 1, useful if behavior over time matters.
-3. **pmady scaler mock collector.** Only for developing that scaler itself; in-repo Go mock, not a cluster fixture [S4].
+1. **Fake DCGM exporter** ([crazytaxii/fake-dcgm-exporter](https://github.com/crazytaxii/fake-dcgm-exporter)): simulates 8 GPUs, serves legacy `DCGM_FI_*` series on :9400 with the full label set, maps GPUs to pods via config (`workloads: [{podName, namespace, gpus}]`); assigned GPUs report `DCGM_FI_DEV_GPU_UTIL` 25, unassigned 0, enough to exercise activation and scale-to-zero [S26][S27]. Ship as Deployment+Service, scrape via user-workload monitoring or point the CMA Prometheus trigger at it directly [S7]. Small, low-activity project: a dev fixture, not a product.
+2. **DCGM injection framework** ([saiakhil2012/dcgm-fake-gpu-exporter](https://github.com/saiakhil2012/dcgm-fake-gpu-exporter)): 1-16 fake GPUs with 7 behavior profiles (stable, spike, degrading, faulty, chaos, wave) using DCGM's injection APIs [S28], gated by `DCGM_ENABLE_INJECTION_APIS=1` [S29] and dcgm-exporter's `--fake-gpus` [S15]. Heavier, useful when behavior over time matters.
+3. **pmady mock collector**: in-repo Go mock for that scaler's own tests, not a cluster fixture [S4].
 
-Recommended dev-cluster plan (no GPU Operator needed; it would just sit idle with all GPU daemonsets at 0/0 since NFD finds no `pci-10de` nodes [S20]):
+Recommended dev plan (no GPU Operator needed; it would sit idle with its DaemonSets at 0/0 since NFD finds no `pci-10de` nodes [S20]): deploy the fake exporter attributing GPUs to our sample function pods; add a dummy GPU-function Deployment (no real `nvidia.com/gpu` limit, which would strand it Pending [S6]) plus a ScaledObject with a `prometheus` trigger on `DCGM_FI_DEV_GPU_UTIL` and an `activationThreshold`; drive the fake utilization up/down and observe CMA scaling, `keda_scaler_metrics_value`, external metrics reads, and dashboard queries.
 
-- Deploy the fake DCGM exporter with a config that attributes GPUs to our sample function pods (namespaces, pod names, one "function" per workload).
-- Deploy a dummy GPU-function Deployment (no real `nvidia.com/gpu` limit; that would strand it Pending [S6]) plus a ScaledObject with a `prometheus` trigger querying `DCGM_FI_DEV_GPU_UTIL` from the fake exporter, with an `activationThreshold` to demo scale-to-zero.
-- Edit the fake exporter's config (or values) to drive utilization up/down and observe CMA scaling, `keda_scaler_metrics_value`, external metrics API reads, and the dashboard queries.
-
-What this does not validate: real metric names/units of the dcgm-exporter version the GPU Operator ships (see 2.1 name drift), GPU Operator integration on OpenShift, and actual GPU scheduling (device plugin, node selectors). Those need one real GPU node.
+Not validated this way: real metric names/units of the operator-shipped dcgm-exporter (2.1 drift), GPU Operator integration on OpenShift, and GPU scheduling. Those need one real GPU node.
 
 ## 5. Gaps and limitations
 
-1. **No supported GPU-aware scaler on OCP.** The only CMA-documented route is the Prometheus trigger over DCGM [S13], which is signal-agnostic and adds 15-30s of scrape latency to the scaling path [S3]. The purpose-built ecosystem (external scalers like pmady/keda-gpu-scaler) needs the `external` trigger, which CMA does not document [S13]; upstream has no native GPU scaler and has not accepted one [S1][S2].
-2. **Per-function GPU attribution is opt-in.** Default DCGM labels give `pod`/`namespace`/`container` [S14][S23]; identifying a series as belonging to function X requires either `enablePodLabels` + a pod-label allowlist on the GPU Operator ClusterPolicy (off by default, needs cluster-scoped pod read [S24][S25]) or a query-side join with kube-state-metrics. The ClusterPolicy change is a deployment-level change outside the functions plugin, for the gap analysis.
-3. **Attribution is only as good as the assignment.** Pod labels exist only while a pod holds the GPU via the device plugin; shared/time-sliced GPUs need `--kubernetes-virtual-gpus` [S15]. At scale-to-zero, the workload's pods vanish, so the GPU series persist (node-level exporter) but lose their `pod` label. Dashboards must treat "GPU idle, unattributed" as the zero-replica state, not as missing data.
-4. **Scale-to-zero works, cold start is the cost.** `activationThreshold` on a DCGM-backed Prometheus trigger gives 0->1 activation on a signal that survives zero replicas (unlike app-served metrics [S13]). But a GPU function's 0->1 includes node scheduling, CUDA/driver init, and (for model-serving functions) model load; `cooldownPeriod`/`idleReplicaCount` tuning will matter more than for CPU functions. The pmady profiles treat this the same way (activation thresholds of 1-10%) [S3].
-5. **Function deployment/runtime changes needed for GPU functions**: `nvidia.com/gpu` resource limits, scheduling onto GPU nodes (node selectors/tolerations for `nvidia.com/gpu.present`), and the deploy pipeline (func CLI / our scaffold) setting the function-identifying pod labels that DCGM enrichment or the kube-state-metrics join picks up.
-6. **Metric-name drift.** dcgm-exporter's default CSV now uses canonical names/units (`DCGM_FI_DEV_GPU_UTIL_RATIO` as ratio, `DCGM_FI_DEV_FB_USED_BYTES` in bytes) [S17] while docs, vendor examples, and fake exporters still use legacy percent/MiB names [S6][S14][S26]. Dashboards and ScaledObject queries must pin to whatever the running exporter emits; verify live.
-7. **pmady/keda-gpu-scaler specifics** (if it ever became relevant): no multi-node aggregation yet [S3], OpenShift untested [S4], single maintainer.
+1. **No supported GPU-aware scaler on OCP.** Only the Prometheus trigger over DCGM is CMA-documented [S13], and it adds 15-30s scrape latency to the scaling path [S3]. Purpose-built external scalers need the undocumented `external` trigger; upstream has no native scaler [S1][S2].
+2. **Per-function GPU attribution is opt-in.** Default labels give `pod`/`namespace`/`container` [S14][S23]; identifying a series as function X needs `enablePodLabels` + allowlist on the ClusterPolicy (off by default, cluster-scoped pod read [S24][S25]) or a query-side join with kube-state-metrics. The ClusterPolicy change is a deployment-level change outside the functions plugin.
+3. **Attribution only exists while a pod holds the GPU** (device-plugin assignment); shared GPUs need `--kubernetes-virtual-gpus` [S15]. At scale-to-zero the pods vanish, so GPU series persist but lose their `pod` label; dashboards must read "GPU idle, unattributed" as the zero-replica state, not as missing data.
+4. **Scale-to-zero works, cold start is the cost.** A DCGM-backed `activationThreshold` survives zero replicas (unlike app-served metrics [S13]), but a GPU function's 0->1 includes scheduling, CUDA/driver init and (for model serving) model load; `cooldownPeriod`/`idleReplicaCount` tuning matters more than for CPU functions.
+5. **Function deployment changes for GPU functions**: `nvidia.com/gpu` limits, GPU-node scheduling (selectors/tolerations), and function-identifying pod labels for the DCGM enrichment or the kube-state-metrics join.
+6. **Metric-name drift** between dcgm-exporter versions [S6][S14][S17]; dashboards and ScaledObject queries must pin to what the running exporter emits.
+7. **pmady/keda-gpu-scaler specifics**: no multi-node aggregation [S3], OpenShift untested [S4], single maintainer.
 
 ## Sources
 
