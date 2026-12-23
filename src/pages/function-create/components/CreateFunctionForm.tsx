@@ -38,64 +38,64 @@ const runtimeOptions = [
 
 type EnvVarField = 'plainEnvVars' | 'secretEnvVars' | 'configMapEnvVars';
 
+// The project is owned by the page, so it is not form state.
+type FormFields = Omit<CreateFunctionFormData, 'project'>;
+
 interface CreateFunctionFormProps {
   secrets: K8sKeyedResource[];
-  configMaps: K8sKeyedResource[];
-  resourcesProject: string; // the project secrets and configMaps belong to
+  configMaps: K8sKeyedResource[]; // belong to project, the page empties them when it changes
   isSubmitting: boolean;
   projects: string[];
   systemProjects: string[];
-  initialProject: string;
+  project: string;
   onSubmit: (data: CreateFunctionFormData) => void;
   onCancel: () => void;
-  onPickProject: (project: string) => void;
+  onProjectChange: (project: string) => void;
 }
 
 export function CreateFunctionForm({
   secrets,
   configMaps,
-  resourcesProject,
   onSubmit,
   onCancel,
-  onPickProject,
   isSubmitting,
   projects,
   systemProjects,
-  initialProject,
+  project,
+  onProjectChange,
 }: CreateFunctionFormProps) {
   const { t } = useTranslation('plugin__console-functions-plugin');
 
-  // The field is seeded from initialProject when the form mounts and is the user's from then on.
-  const { fields, setField, setProjectFormField, setEnvVars, isValid } =
-    useCreateFunctionForm(initialProject);
+  const { fields, setField, applyProject, setEnvVars, isValid } = useCreateFunctionForm(project);
 
-  // Right after a project change the lists still belong to the previous project; offering
-  // them would let the user pick a resource from the wrong project.
-  const resourcesMatch = resourcesProject === fields.project;
+  const changeProject = (newProject: string) => {
+    applyProject(newProject);
+    onProjectChange(newProject);
+  };
 
   return (
     <Form
       onSubmit={(e) => {
         e.preventDefault();
-        onSubmit({ ...fields });
+        onSubmit({ ...fields, project });
       }}
     >
       <GithubSettingsSection fields={fields} setField={setField} />
       <FunctionSettingsSection
         fields={fields}
         setField={setField}
+        project={project}
         projects={projects}
         systemProjects={systemProjects}
-        setProjectFormField={setProjectFormField}
-        onPickProject={onPickProject}
+        onProjectChange={changeProject}
       />
       <EnvVarSection
-        secrets={resourcesMatch ? secrets : []}
-        configMaps={resourcesMatch ? configMaps : []}
+        secrets={secrets}
+        configMaps={configMaps}
         plainEnvVars={fields.plainEnvVars}
         secretEnvVars={fields.secretEnvVars}
         configMapEnvVars={fields.configMapEnvVars}
-        project={fields.project}
+        project={project}
         onEnvVarChange={setEnvVars}
       />
       <ActionGroup>
@@ -115,32 +115,30 @@ export function CreateFunctionForm({
   );
 }
 
-function useCreateFunctionForm(initialProject: string) {
+function useCreateFunctionForm(project: string) {
   const { user } = useContext(AuthContext);
-  const [fields, setFields] = useState<CreateFunctionFormData>({
+  const [fields, setFields] = useState<FormFields>({
     owner: user?.name ?? '',
     repo: '',
     branch: '',
     name: '',
     runtime: 'node',
-    registry: OCP_INTERNAL_REGISTRY + initialProject,
-    project: initialProject,
+    registry: OCP_INTERNAL_REGISTRY + project,
     plainEnvVars: [],
     secretEnvVars: [],
     configMapEnvVars: [],
   });
 
-  const setField = (key: keyof CreateFunctionFormData, value: string) => {
+  const setField = (key: keyof FormFields, value: string) => {
     setFields((prev) => ({ ...prev, [key]: value }));
   };
 
-  // Secrets and ConfigMaps are project scoped, so a project change invalidates every
-  // resource selection made against the previous one.
-  const setProject = (project: string) => {
+  // The registry follows the project. Secrets and ConfigMaps are project scoped, so a project
+  // change also invalidates every resource selection made against the previous one.
+  const applyProject = (newProject: string) => {
     setFields((prev) => ({
       ...prev,
-      project,
-      registry: OCP_INTERNAL_REGISTRY + project,
+      registry: OCP_INTERNAL_REGISTRY + newProject,
       secretEnvVars: prev.secretEnvVars.map((e) => ({ ...e, resourceName: '', resourceKey: '' })),
       configMapEnvVars: prev.configMapEnvVars.map((e) => ({
         ...e,
@@ -160,22 +158,22 @@ function useCreateFunctionForm(initialProject: string) {
     fields.branch &&
     fields.name &&
     fields.registry &&
-    fields.project &&
+    project &&
     areEnvVarsValid(fields.plainEnvVars, fields.secretEnvVars, fields.configMapEnvVars),
   );
 
   return {
     fields,
     setField,
-    setProjectFormField: setProject,
+    applyProject,
     setEnvVars,
     isValid,
   };
 }
 
 interface GithubSettingsSectionProps {
-  fields: CreateFunctionFormData;
-  setField: (key: keyof CreateFunctionFormData, value: string) => void;
+  fields: FormFields;
+  setField: (key: keyof FormFields, value: string) => void;
 }
 
 const GithubSettingsSection = ({ fields, setField }: GithubSettingsSectionProps) => {
@@ -207,21 +205,21 @@ const GithubSettingsSection = ({ fields, setField }: GithubSettingsSectionProps)
 };
 
 interface FunctionSettingsSectionProps {
-  fields: CreateFunctionFormData;
-  setField: (key: keyof CreateFunctionFormData, value: string) => void;
+  fields: FormFields;
+  setField: (key: keyof FormFields, value: string) => void;
+  project: string;
   projects: string[];
   systemProjects: string[];
-  setProjectFormField: (project: string) => void;
-  onPickProject: (project: string) => void;
+  onProjectChange: (project: string) => void;
 }
 
 const FunctionSettingsSection = ({
   fields,
   setField,
+  project,
   projects,
   systemProjects,
-  setProjectFormField,
-  onPickProject,
+  onProjectChange,
 }: FunctionSettingsSectionProps) => {
   const { t } = useTranslation('plugin__console-functions-plugin');
 
@@ -253,9 +251,8 @@ const FunctionSettingsSection = ({
       <ProjectInput
         projects={projects}
         systemProjects={systemProjects}
-        value={fields.project}
-        setProjectFormField={setProjectFormField}
-        onPickProject={onPickProject}
+        value={project}
+        onChange={onProjectChange}
       />
     </FormSection>
   );
@@ -265,25 +262,11 @@ interface ProjectInputProps {
   projects: string[];
   systemProjects: string[];
   value: string;
-  setProjectFormField: (project: string) => void; // set the project field in the form
-  onPickProject: (project: string) => void; // tells the page the user picked, so it loads that project's Secrets and ConfigMaps
+  onChange: (project: string) => void;
 }
 
-function ProjectInput({
-  projects,
-  systemProjects,
-  value,
-  setProjectFormField,
-  onPickProject,
-}: ProjectInputProps) {
+function ProjectInput({ projects, systemProjects, value, onChange }: ProjectInputProps) {
   const { t } = useTranslation('plugin__console-functions-plugin');
-
-  // A pick from the dropdown is final, so the page can load its Secrets and ConfigMaps
-  // right away.
-  const selectProject = (val: string) => {
-    setProjectFormField(val);
-    onPickProject(val);
-  };
 
   if (!projects.length) {
     return (
@@ -296,8 +279,8 @@ function ProjectInput({
     );
   }
 
-  // With a single choice there is nothing to pick, so the field is rendered read-only. It
-  // was seeded into the form when it mounted, so there is nothing to keep in sync here.
+  // With a single choice there is nothing to pick, so the field is rendered read-only. The
+  // page already uses it as the project.
   const soleProject = projects.length === 1 ? projects[0] : null;
 
   return (
@@ -314,7 +297,7 @@ function ProjectInput({
         <FormSelect
           id="project"
           value={value}
-          onChange={(_, val) => selectProject(val)}
+          onChange={(_, val) => onChange(val)}
           aria-label={t('Project')}
         >
           <FormSelectOption value="" label={t('Select...')} isPlaceholder hidden />

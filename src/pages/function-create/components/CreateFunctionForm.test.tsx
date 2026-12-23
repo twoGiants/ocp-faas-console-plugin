@@ -1,5 +1,6 @@
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { useState } from 'react';
 import { AuthContext } from '../../../common/context/AuthProvider';
 import { AuthUser, K8sKeyedResource } from '../../../common/types';
 import { CreateFunctionForm } from './CreateFunctionForm';
@@ -45,19 +46,32 @@ describe('CreateFunctionForm', () => {
     isSubmitting: false,
     secrets: emptySecrets,
     configMaps: emptyConfigMaps,
-    resourcesProject: '',
     projects: ['default', 'demo', 'mine', 'my-project', 'project-a', 'project-b'],
     systemProjects: [] as string[],
-    initialProject: '',
-    onPickProject: vi.fn(),
+    project: '',
+    onProjectChange: vi.fn(),
   };
 
-  // The form owns the project and only notifies the page, so nothing is fed back down.
-  // That is the contract the form is written against.
   type Overrides = Partial<React.ComponentProps<typeof CreateFunctionForm>>;
 
+  // The page owns the project. This stands in for it, so a pick reaches the field.
+  function PageStandIn(props: Overrides) {
+    const [project, setProject] = useState(props.project ?? '');
+    return (
+      <CreateFunctionForm
+        {...defaultProps}
+        {...props}
+        project={project}
+        onProjectChange={(p) => {
+          setProject(p);
+          props.onProjectChange?.(p);
+        }}
+      />
+    );
+  }
+
   function renderForm(overrides: Overrides = {}) {
-    return renderWithContext(<CreateFunctionForm {...defaultProps} {...overrides} />);
+    return renderWithContext(<PageStandIn {...overrides} />);
   }
 
   afterEach(() => {
@@ -67,8 +81,8 @@ describe('CreateFunctionForm', () => {
   describe('project autofill', () => {
     const NS_FIELD = { name: /Project/ };
 
-    it('fills the field with the initial project', () => {
-      renderForm({ initialProject: 'demo' });
+    it('shows the project it is given', () => {
+      renderForm({ project: 'demo' });
 
       expect(screen.getByRole('combobox', NS_FIELD)).toHaveValue('demo');
       expect(screen.getByRole('textbox', { name: /Registry/ })).toHaveValue(
@@ -76,32 +90,16 @@ describe('CreateFunctionForm', () => {
       );
     });
 
-    // Autofill is a starting point, not a lock.
-    it('lets the user pick another project than the autofilled one', async () => {
+    it('tells the page when the user picks another project', async () => {
       const user = userEvent.setup();
+      const onProjectChange = vi.fn();
 
-      renderForm({ initialProject: 'demo' });
+      renderForm({ project: 'demo', onProjectChange });
       const field = screen.getByRole('combobox', NS_FIELD);
       await user.selectOptions(field, 'mine');
 
+      expect(onProjectChange).toHaveBeenCalledWith('mine');
       expect(field).toHaveValue('mine');
-    });
-
-    // The field is seeded once, when the form mounts. A later initial project
-    // must not reach back into a field the user has since made their own.
-    it('does not overwrite a picked project when the initial project changes', async () => {
-      const user = userEvent.setup();
-
-      const { rerender } = renderForm();
-      await user.selectOptions(screen.getByRole('combobox', NS_FIELD), 'mine');
-
-      rerender(
-        <AuthContext.Provider value={authContext}>
-          <CreateFunctionForm {...defaultProps} initialProject="demo" />
-        </AuthContext.Provider>,
-      );
-
-      expect(screen.getByRole('combobox', NS_FIELD)).toHaveValue('mine');
     });
   });
 
@@ -335,33 +333,6 @@ describe('CreateFunctionForm', () => {
     expect(container.querySelector('#configmap-key-0')).toBeInTheDocument();
   });
 
-  it('offers the secrets only when they belong to the project in the field', async () => {
-    const user = userEvent.setup();
-    const secrets: K8sKeyedResource[] = [{ name: 'project-a-secret', keys: ['key1'] }];
-
-    const { rerender } = renderForm({
-      secrets,
-      resourcesProject: 'project-a',
-      initialProject: 'project-b',
-    });
-    await user.click(screen.getByRole('button', { name: /Add environment variable/ }));
-
-    expect(screen.queryByRole('option', { name: 'project-a-secret' })).not.toBeInTheDocument();
-
-    rerender(
-      <AuthContext.Provider value={authContext}>
-        <CreateFunctionForm
-          {...defaultProps}
-          secrets={secrets}
-          resourcesProject="project-b"
-          initialProject="project-b"
-        />
-      </AuthContext.Provider>,
-    );
-
-    expect(screen.getByRole('option', { name: 'project-a-secret' })).toBeInTheDocument();
-  });
-
   it('disables Create button when env var name starts with a digit', async () => {
     const user = userEvent.setup();
 
@@ -449,7 +420,6 @@ describe('CreateFunctionForm', () => {
 
     renderForm({
       secrets: [{ name: 'my-secret', keys: ['key1'] }],
-      resourcesProject: 'default',
     });
 
     await user.selectOptions(screen.getByRole('combobox', { name: /Project/ }), 'default');
@@ -527,7 +497,7 @@ describe('CreateFunctionForm', () => {
     const user = userEvent.setup();
 
     const secrets: K8sKeyedResource[] = [{ name: 'my-secret', keys: ['key1'] }];
-    const { container } = renderForm({ secrets, resourcesProject: 'project-a' });
+    const { container } = renderForm({ secrets });
 
     await user.selectOptions(screen.getByRole('combobox', { name: /Project/ }), 'project-a');
 

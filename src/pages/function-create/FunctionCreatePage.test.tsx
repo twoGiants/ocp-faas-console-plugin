@@ -206,6 +206,27 @@ describe('FunctionCreatePage', () => {
     expect(screen.queryByRole('option', { name: 'team-a-secret' })).not.toBeInTheDocument();
   });
 
+  it('stops offering the Secrets of the previous project as soon as another is picked', async () => {
+    const user = userEvent.setup();
+    withProjects('team-a', 'team-b');
+    const teamB = heldUntilTestEnds();
+    getSecretsStub({
+      byProject: { 'team-a': [{ name: 'team-a-secret', keys: ['k'] }] },
+      waitFor: { 'team-b': teamB.held },
+    });
+
+    await renderPage();
+    const field = screen.getByRole('combobox', { name: /Project/ });
+    await user.selectOptions(field, 'team-a');
+    await user.click(screen.getByRole('button', { name: /Add environment variable/ }));
+    expect(await screen.findByRole('option', { name: 'team-a-secret' })).toBeInTheDocument();
+
+    // team-b has not answered yet, so the lists must already be empty.
+    await user.selectOptions(field, 'team-b');
+
+    expect(screen.queryByRole('option', { name: 'team-a-secret' })).not.toBeInTheDocument();
+  });
+
   it('renders UserAvatar in header', async () => {
     noGithubUserStub();
     await renderPage();

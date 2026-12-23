@@ -40,11 +40,10 @@ function FunctionCreatePageContent() {
     isAuthenticated,
     secrets,
     configMaps,
-    resourcesProject,
     projects,
     systemProjects,
-    initialProject,
-    onPickProject,
+    project,
+    onProjectChange,
     projectsLoaded,
   } = useFunctionCreatePage();
 
@@ -62,14 +61,13 @@ function FunctionCreatePageContent() {
       <CreateFunctionForm
         secrets={secrets}
         configMaps={configMaps}
-        resourcesProject={resourcesProject}
         onSubmit={handleSubmit}
         onCancel={handleCancel}
-        onPickProject={onPickProject}
         isSubmitting={isSubmitting}
         projects={projects}
         systemProjects={systemProjects}
-        initialProject={initialProject}
+        project={project}
+        onProjectChange={onProjectChange}
       />
     );
   };
@@ -116,15 +114,23 @@ function useFunctionCreatePage() {
   const [activeProject] = useActiveNamespace();
   const initialProject = resolveInitialProject(projects, systemProjects, activeProject);
 
-  // null until the user picks a project; until then the field shows the prefill.
+  // null until the user picks a project; until then the project is the suggested one.
   const [pickedProject, setPickedProject] = useState<string | null>(null);
+  const project = pickedProject ?? initialProject;
 
   const {
-    project: resourcesProject,
     secrets,
     configMaps,
     error: resourcesError,
-  } = useSecretsAndConfigMaps(pickedProject ?? initialProject);
+    clear: clearResources,
+  } = useSecretsAndConfigMaps(project);
+
+  // Secrets and ConfigMaps are project scoped, so the old lists go the moment the project
+  // changes instead of staying on offer until the new project answers.
+  const onProjectChange = (newProject: string) => {
+    setPickedProject(newProject);
+    clearResources();
+  };
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -164,14 +170,13 @@ function useFunctionCreatePage() {
     resourcesError,
     handleSubmit,
     handleCancel,
-    onPickProject: setPickedProject,
+    onProjectChange,
     isAuthenticated,
     secrets,
     configMaps,
-    resourcesProject,
     projects,
     systemProjects,
-    initialProject,
+    project,
     projectsLoaded,
   };
 }
@@ -248,16 +253,17 @@ function useProjectOptions() {
 }
 
 interface ProjectResources {
-  project: string;
   secrets: K8sKeyedResource[];
   configMaps: K8sKeyedResource[];
   error?: string;
 }
 
-// The Secrets and ConfigMaps of project. The returned project says which project the lists
-// belong to; it is empty until the current project has answered.
+const NO_RESOURCES: ProjectResources = { secrets: [], configMaps: [] };
+
+// The Secrets and ConfigMaps of project. clear() empties the lists right away, so the caller
+// can drop them on a project change without waiting for the new project to answer.
 function useSecretsAndConfigMaps(project: string) {
-  const [result, setResult] = useState<ProjectResources>();
+  const [resources, setResources] = useState<ProjectResources>(NO_RESOURCES);
 
   useEffect(() => {
     if (!project) return;
@@ -271,9 +277,9 @@ function useSecretsAndConfigMaps(project: string) {
           getSecrets(project),
           getConfigMaps(project),
         ]);
-        if (!stale) setResult({ project, secrets, configMaps });
+        if (!stale) setResources({ secrets, configMaps });
       } catch (err) {
-        if (!stale) setResult({ project, secrets: [], configMaps: [], error: errorMessage(err) });
+        if (!stale) setResources({ ...NO_RESOURCES, error: errorMessage(err) });
       }
     })();
 
@@ -282,6 +288,5 @@ function useSecretsAndConfigMaps(project: string) {
     };
   }, [project]);
 
-  if (result?.project !== project) return { project: '', secrets: [], configMaps: [] };
-  return result;
+  return { ...resources, clear: () => setResources(NO_RESOURCES) };
 }
